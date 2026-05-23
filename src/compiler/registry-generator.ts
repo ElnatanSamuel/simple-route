@@ -1,0 +1,237 @@
+/**
+ * ============================================================================
+ * SIROU - Static Registry Generator
+ * ============================================================================
+ *
+ * Generates the hardcoded registry.js file inside .sirou/.
+ * This file contains physical static import statements and builds an
+ * absolute string-to-component reference map object.
+ *
+ * WHY STATIC IMPORTS:
+ * Dynamic require() or import() with runtime string paths breaks
+ * tree-shaking in bundlers like Vite and Webpack. By generating
+ * explicit static import statements at build time, we ensure:
+ * - Full tree-shaking compatibility
+ * - Static analysis support for bundlers
+ * - Zero runtime string-to-module resolution
+ * - Compile-time validation of import paths
+ */
+
+import * as path from 'path';
+import type { RouteSchema, RouteSchemaEntry } from '../types';
+import { atomicWriteFileSync, ensureDirectorySync } from './file-writer';
+
+// ---------------------------------------------------------------------------
+// Import Path Resolution
+// ---------------------------------------------------------------------------
+
+/**
+ * Resolves a schema filePath (relative to project root) into an import path
+ * that works from inside the .sirou/ directory.
+ *
+ * Example:
+ *   filePath: "./src/views/Home"
+ *   projectRoot: "/Users/dev/myapp"
+ *   outputDir: "/Users/dev/myapp/.sirou"
+ *   → "../src/views/Home"
+ */
+function resolveImportPath(filePath: string, projectRoot: string, outputDir: string): string {
+  /**
+   * Resolve the filePath relative to the project root to get an absolute path,
+   * then compute the relative path from the output directory.
+   */
+  const absolutePath = path.resolve(projectRoot, filePath);
+  let relativePath = path.relative(outputDir, absolutePath);
+
+  /* Ensure the path starts with ./ or ../ for explicit relative imports */
+  if (!relativePath.startsWith('.')) {
+    relativePath = './' + relativePath;
+  }
+
+  /* Normalize path separators to forward slashes for cross-platform compat */
+  return relativePath.replace(/\\/g, '/');
+}
+
+// ---------------------------------------------------------------------------
+// Registry Code Generation
+// ---------------------------------------------------------------------------
+
+/**
+ * Generates the static import block.
+ * Each route gets a named import using its componentKey as the binding name.
+ *
+ * Output example:
+ *   import Home from "../src/views/Home";
+ *   import UserProfile from "../src/views/UserProfile";
+ */
+function generateImportBlock(schema: RouteSchema, projectRoot: string, outputDir: string): string {
+  const lines: string[] = [];
+
+  for (const entry of schema) {
+    const importPath = resolveImportPath(entry.filePath, projectRoot, outputDir);
+    lines.push(`import ${entry.componentKey} from "${importPath}";`);
+  }
+
+  return lines.join('\n');
+}
+
+/**
+ * Generates the component registry map object.
+ * This is a frozen object literal mapping componentKey strings to
+ * their imported component references.
+ *
+ * Output example:
+ *   export const componentRegistry = Object.freeze({
+ *     "Home": Home,
+ *     "UserProfile": UserProfile,
+ *   });
+ */
+function generateRegistryMap(schema: RouteSchema): string {
+  const entries: string[] = [];
+
+  for (const entry of schema) {
+    entries.push(`  "${entry.componentKey}": ${entry.componentKey}`);
+  }
+
+  return `export const componentRegistry = Object.freeze({\n${entries.join(',\n')}\n});`;
+}
+
+/**
+ * Generates the route manifest array with route metadata.
+ * This is the runtime-consumable manifest that adapters use to wire routes.
+ *
+ * Output example:
+ *   export const routeManifest = Object.freeze([
+ *     { path: "/", componentKey: "Home", requireAuth: false, allowedRoles: [] },
+ *     ...
+ *   ]);
+ */
+function generateManifestArray(schema: RouteSchema): string {
+  const entries: string[] = [];
+
+  for (const entry of schema) {
+    const requireAuth = entry.requireAuth === true;
+    const allowedRoles = entry.allowedRoles ?? [];
+    const rolesStr = JSON.stringify(allowedRoles);
+
+    entries.push(
+      `  Object.freeze({ path: ${JSON.stringify(entry.path)}, componentKey: ${JSON.stringify(entry.componentKey)}, requireAuth: ${requireAuth}, allowedRoles: Object.freeze(${rolesStr}) })`
+    );
+  }
+
+  return `export const routeManifest = Object.freeze([\n${entries.join(',\n')}\n]);`;
+}
+
+// ---------------------------------------------------------------------------
+// TypeScript Declaration Generation
+// ---------------------------------------------------------------------------
+
+/**
+ * Generates a TypeScript declaration file (.d.ts) for the registry.
+ * This provides type safety when consuming the registry from TypeScript adapters.
+ */
+function generateTypeDeclaration(schema: RouteSchema): string {
+  const lines: string[] = [
+    '/**',
+    ' * Auto-generated by Sirou compiler. DO NOT EDIT.',
+    ' */',
+    '',
+    'import type { ComponentType } from "react";',
+    'import type { RouteComponentProps } from "sirou/types";',
+    '',
+  ];
+
+  /* Component registry type */
+  lines.push('export declare const componentRegistry: Readonly<{');
+  for (const entry of schema) {
+    lines.push(`  readonly "${entry.componentKey}": ComponentType<RouteComponentProps>;`);
+  }
+  lines.push('}>;');
+  lines.push('');
+
+  /* Route manifest entry type */
+  lines.push('interface ManifestEntry {');
+  lines.push('  readonly path: string;');
+  lines.push('  readonly componentKey: string;');
+  lines.push('  readonly requireAuth: boolean;');
+  lines.push('  readonly allowedRoles: readonly string[];');
+  lines.push('}');
+  lines.push('');
+  lines.push('export declare const routeManifest: readonly ManifestEntry[];');
+
+  return lines.join('\n');
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+/**
+ * Generates the complete registry file set inside the output directory.
+ *
+ * Generated files:
+ * - registry.js — Static imports + component map + route manifest
+ * - registry.d.ts — TypeScript declarations for type safety
+ *
+ * @returns Array of absolute paths to generated files
+ */
+export function generateRegistry(
+  schema: RouteSchema,
+  projectRoot: string,
+  outputDir: string
+): string[] {
+  ensureDirectorySync(outputDir);
+
+  const generatedFiles: string[] = [];
+
+  /* --- registry.js --- */
+  const registryContent = [
+    '/**',
+    ' * ============================================================================',
+    ' * SIROU - Compiled Component Registry',
+    ' * Auto-generated by the Sirou AOT compiler. DO NOT EDIT MANUALLY.',
+    ` * Generated at: ${new Date().toISOString()}`,
+    ` * Route count: ${schema.length}`,
+    ' * ============================================================================',
+    ' */',
+    '',
+    '/* Static imports — ensures full tree-shaking compatibility */',
+    generateImportBlock(schema, projectRoot, outputDir),
+    '',
+    '/* Component registry — frozen string-to-component reference map */',
+    generateRegistryMap(schema),
+    '',
+    '/* Route manifest — frozen metadata array for runtime adapters */',
+    generateManifestArray(schema),
+  ].join('\n');
+
+  const registryPath = path.join(outputDir, 'registry.js');
+  atomicWriteFileSync(registryPath, registryContent + '\n');
+  generatedFiles.push(registryPath);
+
+  /* --- registry.d.ts --- */
+  const declarationContent = generateTypeDeclaration(schema);
+  const declarationPath = path.join(outputDir, 'registry.d.ts');
+  atomicWriteFileSync(declarationPath, declarationContent + '\n');
+  generatedFiles.push(declarationPath);
+
+  return generatedFiles;
+}
+
+/**
+ * Generates just the import path mapping without writing files.
+ * Useful for testing and debugging the import resolution logic.
+ */
+export function resolveAllImportPaths(
+  schema: RouteSchema,
+  projectRoot: string,
+  outputDir: string
+): ReadonlyMap<string, string> {
+  const map = new Map<string, string>();
+
+  for (const entry of schema) {
+    map.set(entry.componentKey, resolveImportPath(entry.filePath, projectRoot, outputDir));
+  }
+
+  return map;
+}
